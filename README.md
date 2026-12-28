@@ -4,6 +4,8 @@ A live wallpaper for Windows: an eye made of text characters that follows your c
 
 This program was made with the help of AI (Claude).
 
+![The eye follows the cursor](preview.gif)
+
 ![Classic look](preview.png)
 ![Realistic look](preview-realistic.png)
 ![Galaxy look](preview-galaxy.png)
