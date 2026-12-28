@@ -84,6 +84,7 @@ static unsafe class Native
     [DllImport(U, CharSet = W)] public static extern bool GetMonitorInfo(IntPtr m, ref MONITORINFO i);
     [DllImport(U)] public static extern bool ScreenToClient(IntPtr h, ref POINT p);
     [DllImport(U)] public static extern bool GetCursorPos(out POINT p);
+    [DllImport(U)] static extern short GetAsyncKeyState(int key);
     [DllImport(U)] public static extern bool GetWindowRect(IntPtr h, out RECT r);
     [DllImport(U)] public static extern bool IsWindowVisible(IntPtr h);
     [DllImport(U)] public static extern bool IsIconic(IntPtr h);
@@ -140,6 +141,17 @@ static unsafe class Native
         setting = ok ? *(Guid*)data : Guid.Empty;
         value = ok ? data[5] : 0;
         return ok;
+    }
+
+    static bool mouseDown;
+
+    /// <summary>The left or the right mouse button has been pressed since the last call. Nothing but these two buttons is ever read.</summary>
+    public static bool MousePressed()
+    {
+        int state = GetAsyncKeyState(1) | GetAsyncKeyState(2);
+        bool down = (state & 0x8000) != 0, pressed = (state & 1) != 0 || down && !mouseDown;
+        mouseDown = down;
+        return pressed;
     }
 
     /// <summary>Low priority plus EcoQoS: Windows runs the app on efficient cores.</summary>

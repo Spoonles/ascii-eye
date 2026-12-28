@@ -14,7 +14,9 @@ unsafe sealed class Eye : IDisposable
     const int ModeIris = 0, ModeWhite = 1, ModeLids = 2, ModeLashes = 3, ModeGlint = 4;   // the first 4 match enum Part
     const int Parts = 4;
     const double HueInterval = 1.0 / 16;         // how often the gradient of a resting eye moves
-    const uint Background = 0x07060B;             // RGB
+    const uint Dark = Settings.DarkBackground;   // RGB; the eyeball is always drawn on it
+    const int Hollow = ModeGlint << 19;          // an empty cell of the eyeball; 0 is an empty cell of the background
+    const double SleepAfter = 60;                // seconds without the mouse
 
     // grid limits of the classic look, in units of half the eye width
     const float HalfW = 1.22f, HalfH = 0.74f;
@@ -28,8 +30,8 @@ unsafe sealed class Eye : IDisposable
     public bool Covered;
 
     readonly int cellW, cellH, cols, rows, width, height, left, top;
-    readonly float scale;
-    float centerX, centerY;
+    readonly float scale, middleX, middleY;      // the eye centre inside the area, in pixels
+    float centerX, centerY;                      // and on the screen
     readonly byte[] atlas;
     readonly int[] state;
 
@@ -59,6 +61,15 @@ unsafe sealed class Eye : IDisposable
     static readonly float[] turn = new float[Parts];      // part of the hue loop from the first colour to the last
     static readonly float[] fibers = BuildFibers();
 
+    // what the eye does by itself, its place and the background
+    static bool blinks, sleeps, pupilMoves, glances;
+    static double blinkPace = 1;                          // longer or shorter pauses between blinks
+    static int size = 100, shiftX, shiftY;
+    static uint background = Dark;
+
+    /// <summary>The eye reacts to clicks, so the caller has to watch the mouse buttons.</summary>
+    public static bool Clicks { get; private set; }
+
     // detailed looks: their tables and the skin that does not depend on the moving lids
     readonly Art art;
     readonly float[] skinLight, skinHue, glyphLevel;
@@ -68,6 +79,16 @@ unsafe sealed class Eye : IDisposable
     int lidKey = int.MinValue;
     readonly double[] flow = new double[Parts];  // gradient phase of each part, 0..1
     double nextBlink = 2.5, blinkStart = -1;
+    double lastMove = -1, nextGlance;
+    // reactions to a click: the eye squints, trembles or gets scared and looks away
+    const int Squint = 0, Tremble = 1, Scare = 2, Reactions = 3;
+    const double ReactionTime = 0.8;
+    double flinch = -1;                          // when the last reaction began
+    int reaction;
+    float squeeze;                               // how far the reaction closes the lids
+    Native.POINT lastCursor;
+    bool glancing, repaint = true;
+    float glanceX, glanceY, doze;                // doze: 0 awake, 1 asleep
     readonly Random random;
 
     /// <summary>Creates an eye, or returns null if the area is too small or there is no memory for the picture.</summary>
@@ -91,25 +112,34 @@ unsafe sealed class Eye : IDisposable
         atlas = BuildAtlas(cellH, out cellW);
         if (art != null) glyphLevel = FillAtlas(atlas, cellW * cellH);
 
-        scale = art != null ? Math.Min(w * art.FitW, h * art.FitH) : Math.Min(w * 0.34f, h * 0.60f);
-        cols = art != null ? w / cellW : (int)(2 * HalfW * scale / cellW);
-        rows = art != null ? h / cellH : (int)Math.Min(2 * HalfH * scale / cellH, h / cellH);
+        scale = (art != null ? Math.Min(w * art.FitW, h * art.FitH) : Math.Min(w * 0.34f, h * 0.60f)) * size / 100f;
+        middleX = w * (0.5f + 0.4f * shiftX / 100f);
+        middleY = h * (0.5f - 0.4f * shiftY / 100f);
+        // the classic look takes only its own part of the screen, the detailed ones paint all of it
+        float gridL = 0, gridT = 0, gridR = w, gridB = h;
+        if (art == null)
+        {
+            gridL = Math.Max(0, middleX - HalfW * scale); gridR = Math.Min(w, middleX + HalfW * scale);
+            gridT = Math.Max(0, middleY - HalfH * scale); gridB = Math.Min(h, middleY + HalfH * scale);
+        }
+        cols = Math.Max(1, (int)((gridR - gridL) / cellW));
+        rows = Math.Max(1, (int)((gridB - gridT) / cellH));
         width = cols * cellW;
         height = rows * cellH;
-        left = (w - width) / 2;
-        top = (h - height) / 2;
+        left = (int)(gridL + (gridR - gridL - width) / 2);
+        top = (int)(gridT + (gridB - gridT - height) / 2);
         MoveTo(area);
 
         xs = new float[cols]; ys = new float[rows];
         upper0 = new float[cols]; lower0 = new float[cols];
         for (int c = 0; c < cols; c++)
         {
-            float x = xs[c] = (left + (c + 0.5f) * cellW - w * 0.5f) / scale;
+            float x = xs[c] = (left + (c + 0.5f) * cellW - middleX) / scale;
             float a = Math.Min(1f, Math.Abs(x));
             upper0[c] = art != null ? art.Upper(x) : Up * (1f - (float)Math.Pow(a, 2.3));
             lower0[c] = art != null ? art.Lower(x) : -Low * (1f - (float)Math.Pow(a, 2.0));
         }
-        for (int r = 0; r < rows; r++) ys[r] = (h * 0.5f - top - (r + 0.5f) * cellH) / scale;
+        for (int r = 0; r < rows; r++) ys[r] = (middleY - top - (r + 0.5f) * cellH) / scale;
 
         state = new int[cols * rows];
         ball = new HueList(state.Length);
@@ -133,26 +163,44 @@ unsafe sealed class Eye : IDisposable
         if (bits == null) { Native.DeleteDC(dc); throw new OutOfMemoryException(); }
         oldBitmap = Native.SelectObject(dc, bitmap);
         pixels = (uint*)bits;
-        for (int i = 0; i < width * height; i++) pixels[i] = Background;
-        brush = Native.CreateSolidBrush((Background & 0xFF) << 16 | (Background & 0xFF00) | Background >> 16);
+        Invalidate();
+    }
+
+    /// <summary>Goes on from where the previous eye of the same window was.</summary>
+    public void Continue(Eye old)
+    {
+        yaw = old.yaw; pitch = old.pitch; pupil = old.pupil; doze = old.doze;
+        nextBlink = old.nextBlink; blinkStart = old.blinkStart; flinch = old.flinch; reaction = old.reaction; squeeze = old.squeeze;
+        lastMove = old.lastMove; lastCursor = old.lastCursor;
+        nextGlance = old.nextGlance; glancing = old.glancing; glanceX = old.glanceX; glanceY = old.glanceY;
+        Array.Copy(old.flow, flow, Parts);
+        Covered = old.Covered;
     }
 
     /// <summary>New position on the screen (same size).</summary>
     public void MoveTo(Native.RECT area)
     {
         Area = area;
-        centerX = (area.left + area.right) * 0.5f;
-        centerY = (area.top + area.bottom) * 0.5f;
+        centerX = area.left + middleX;
+        centerY = area.top + middleY;
     }
 
     /// <summary>
     /// Applies settings to all eyes; each one needs Invalidate afterwards.
-    /// Returns true if the look has changed: then the eyes have to be created again.
+    /// Returns true if the look, the size or the place has changed: then the eyes have to be created again.
     /// </summary>
     public static bool Apply(Settings s)
     {
-        bool other = s.Look != look;
+        bool other = s.Look != look || s.Size != size || s.ShiftX != shiftX || s.ShiftY != shiftY;
         look = s.Look;
+        size = s.Size; shiftX = s.ShiftX; shiftY = s.ShiftY;
+        background = (uint)s.Background;
+        blinks = s.Lively && s.Blinking;
+        sleeps = s.Lively && s.Sleeping;
+        pupilMoves = s.Lively && s.Pupil;
+        glances = s.Lively && s.Around;
+        Clicks = s.Lively && s.Clicks;
+        blinkPace = Math.Pow(3, (5 - s.BlinkRate) / 4.0);
         palette = BuildPalette(s);
         for (int i = 0; i < Parts; i++)
         {
@@ -174,7 +222,13 @@ unsafe sealed class Eye : IDisposable
     {
         for (int i = 0; i < state.Length; i++) state[i] = -1;
         lidKey = int.MinValue;
+        repaint = true;
+        if (brush != IntPtr.Zero) Native.DeleteObject(brush);
+        brush = Native.CreateSolidBrush((background & 0xFF) << 16 | (background & 0xFF00) | background >> 16);
     }
+
+    /// <summary>The eye sleeps and nothing on it moves, so it can be drawn less often.</summary>
+    public bool Asleep { get { return doze >= 1f && !animated[ModeLids] && !animated[ModeLashes]; } }
 
     public void Dispose()
     {
@@ -203,9 +257,21 @@ unsafe sealed class Eye : IDisposable
     }
 
     /// <summary>Draws a frame. Returns true while fast motion needs the full frame rate.</summary>
-    public bool Frame(double now, float dt, Native.POINT cursor, bool haveCursor)
+    /// <param name="click">a mouse button has just been pressed</param>
+    public bool Frame(double now, float dt, Native.POINT cursor, bool haveCursor, bool click)
     {
         for (int i = 0; i < Parts; i++) flow[i] = animated[i] ? (flow[i] + dt / period[i]) % 1.0 : 0.0;
+
+        // --- sleep ---
+        if (lastMove < 0 || !haveCursor || cursor.x != lastCursor.x || cursor.y != lastCursor.y || click)
+        {
+            lastMove = now;
+            if (haveCursor) lastCursor = cursor;
+            glancing = false;
+            nextGlance = now + 4 + random.NextDouble() * 5;
+        }
+        bool sleepy = sleeps && now - lastMove > SleepAfter;
+        doze = Math.Max(0f, Math.Min(1f, doze + (sleepy ? dt / 3f : -dt / 0.35f)));
 
         // --- gaze ---
         float tx = 0, ty = 0, near = 0;
@@ -216,19 +282,52 @@ unsafe sealed class Eye : IDisposable
             tx = dx * k;
             ty = dy * k * 0.62f;
             near = 1f / (1f + d2 * 2.5f);
-            if (art != null) { tx *= art.GazeX; ty *= art.GazeY; }
         }
+        // the cursor rests: from time to time the eye looks at something else
+        if (!glances || sleepy) glancing = false;
+        else if (now >= nextGlance)
+        {
+            glancing = !glancing || random.Next(3) == 0;
+            glanceX = (float)(random.NextDouble() - 0.5) * 1.1f;
+            glanceY = (float)(random.NextDouble() - 0.5) * 0.5f;
+            nextGlance = now + (glancing ? 0.5 + random.NextDouble() * 1.4 : 3 + random.NextDouble() * 6);
+        }
+        if (glancing) { tx = glanceX; ty = glanceY; }
+
+        // --- reaction to a click ---
+        if (click && (flinch < 0 || now - flinch > 0.25) &&
+            cursor.x >= Area.left && cursor.x < Area.right && cursor.y >= Area.top && cursor.y < Area.bottom)
+        {
+            flinch = now;
+            reaction = (reaction + 1 + random.Next(Reactions - 1)) % Reactions;      // never the same one twice in a row
+        }
+        bool startled = flinch >= 0 && now - flinch < ReactionTime;
+        if (startled)
+        {
+            float age = (float)(now - flinch);
+            if (reaction == Scare && age < 0.38f) { tx = cursor.x > centerX ? -0.5f : 0.5f; ty *= -0.6f; }
+            float shake = reaction == Tremble ? 0.42f : reaction == Scare ? 0.16f : 0f;
+            shake *= (float)Math.Exp(-age * 4f);
+            tx += shake * (float)Math.Sin(age * 50f);
+            ty += shake * 0.4f * (float)Math.Sin(age * 63f);
+        }
+        if (art != null) { tx *= art.GazeX; ty *= art.GazeY; }
         float ease = 1f - (float)Math.Exp(-dt / 0.065f);
         float mx = tx - yaw, my = ty - pitch;
         yaw += mx * ease;
         pitch += my * ease;
         bool moving = mx * mx + my * my > 1e-5f;
         if (!moving) { yaw = tx; pitch = ty; }
-        float wantPupil = 0.36f + 0.13f * near + 0.012f * (float)Math.Sin(now * 1.7);
-        pupil += (wantPupil - pupil) * (1f - (float)Math.Exp(-dt / 0.25f));
+
+        // --- pupil: small when the cursor is near, large when it is far ---
+        float wantPupil = startled ? (reaction == Scare ? 0.26f : 0.31f) : pupilMoves ? 0.49f - 0.14f * near + 0.012f * (float)Math.Sin(now * 1.7) : 0.40f;
+        pupil += (wantPupil - pupil) * (1f - (float)Math.Exp(-dt / (startled ? 0.06f : 0.25f)));
+        if (Math.Abs(wantPupil - pupil) < 0.001f) pupil = wantPupil;
 
         // --- blinking ---
         float open = 1f;
+        if (!blinks || doze > 0f) nextBlink = now + (blinks ? 1.0 : 2.5);
+        else if (nextBlink > now + 7.5 * blinkPace) nextBlink = now + 7.5 * blinkPace;       // the pauses have become shorter
         if (blinkStart < 0 && now >= nextBlink) blinkStart = now;
         if (blinkStart >= 0)
         {
@@ -236,10 +335,15 @@ unsafe sealed class Eye : IDisposable
             if (p >= 1f)
             {
                 blinkStart = -1;
-                nextBlink = now + (random.Next(6) == 0 ? 0.12 : 2.5 + random.NextDouble() * 5.0);
+                nextBlink = now + (random.Next(6) == 0 ? 0.12 : (2.5 + random.NextDouble() * 5.0) * blinkPace);
             }
             else open = p < 0.38f ? 1f - Smooth(p / 0.38f) : Smooth((p - 0.38f) / 0.62f);
         }
+        float wantSqueeze = !startled || now - flinch > 0.2 ? 0f : reaction == Squint ? 0.45f : reaction == Scare ? 0.3f : 0.15f;
+        squeeze += (wantSqueeze - squeeze) * (1f - (float)Math.Exp(-dt / (wantSqueeze > squeeze ? 0.04f : 0.14f)));
+        if (wantSqueeze == 0f && squeeze < 0.005f) squeeze = 0f;
+        open = Math.Min(open, 1f - squeeze);
+        open = Math.Min(open, 1f - Smooth(doze));
         int openQ = (int)(open * 48f + 0.5f);
         float liftSteps = art != null ? 60f : 90f;
         int liftQ = (int)Math.Round(pitch * liftSteps);
@@ -263,7 +367,15 @@ unsafe sealed class Eye : IDisposable
             if (animated[ModeLids] || animated[ModeLashes]) Recolor(skin);
             nextHue = now + HueInterval;
         }
-        return moving || blinkStart >= 0;
+        if (repaint)
+        {
+            repaint = false;
+            Native.GdiFlush();
+            IntPtr screen = Native.GetDC(Window);
+            PaintAll(screen);
+            Native.ReleaseDC(Window, screen);
+        }
+        return moving || blinkStart >= 0 || startled || squeeze > 0f || doze > 0f && doze < 1f;
     }
 
     /// <summary>The classic look.</summary>
@@ -320,7 +432,7 @@ unsafe sealed class Eye : IDisposable
                     else if (cos > cosIris)
                     {
                         float q = (float)Math.Sqrt(Math.Max(0f, 2f - 2f * cos)) / 0.4072f;  // 0 centre, 1 edge
-                        if (q < pupilR) s = 0;
+                        if (q < pupilR) s = Hollow;
                         else
                         {
                             float a = (float)Math.Atan2(px * vx + py * vy + pz * vz, px * ux + pz * uz) / Tau + 0.5f;
@@ -341,6 +453,7 @@ unsafe sealed class Eye : IDisposable
                         if (edge < 1f) lum *= 0.35f + 0.65f * edge;             // shadow around the iris
                         s = Hued(ball, r * cols + c, Lum(lum, ModeWhite), (x * 0.32f + y * 0.45f + 2f) * whiteSpread);
                     }
+                    if (s == 0) s = Hollow;
                 }
                 else if (lids)
                 {
@@ -352,7 +465,7 @@ unsafe sealed class Eye : IDisposable
                 int idx = r * cols + c;
                 if (st[idx] == s) continue;
                 st[idx] = s;
-                Blit(at + (s & 31) * cellW * cellH, pixels + r * cellH * width + c * cellW, pal[s >> 5]);
+                Blit(at + (s & 31) * cellW * cellH, pixels + r * cellH * width + c * cellW, s, pal[s >> 5]);
                 if (c < dl) dl = c;
                 if (c > dr) dr = c;
                 if (r < dt) dt = r;
@@ -464,7 +577,8 @@ unsafe sealed class Eye : IDisposable
                         else lum += light * 0.6f;
                     }
                     s = Tone(lum, mode);
-                    if (s != 0 && mode != ModeGlint) s = Hued(ball, idx, s, hue);
+                    if (s == 0) s = Hollow;
+                    else if (mode != ModeGlint) s = Hued(ball, idx, s, hue);
                 }
                 else if (lids)
                 {
@@ -501,7 +615,7 @@ unsafe sealed class Eye : IDisposable
 
                 if (st[idx] == s) continue;
                 st[idx] = s;
-                Blit(at + (s & 31) * cellW * cellH, pixels + r * cellH * width + c * cellW, pal[s >> 5]);
+                Blit(at + (s & 31) * cellW * cellH, pixels + r * cellH * width + c * cellW, s, pal[s >> 5]);
                 if (c < dl) dl = c;
                 if (c > dr) dr = c;
                 if (r < dt) dt = r;
@@ -574,7 +688,7 @@ unsafe sealed class Eye : IDisposable
             if (st[idx] == s) continue;
             st[idx] = s;
             int r = idx / cols, c = idx - r * cols;
-            Blit(at + (s & 31) * glyph, pixels + r * cellH * width + c * cellW, pal[s >> 5]);
+            Blit(at + (s & 31) * glyph, pixels + r * cellH * width + c * cellW, s, pal[s >> 5]);
             if (c < dl) dl = c;
             if (c > dr) dr = c;
             if (r < dt) dt = r;
@@ -586,7 +700,7 @@ unsafe sealed class Eye : IDisposable
     /// <summary>Copies only the changed rectangle of cells to the screen.</summary>
     void Present(int dl, int dt, int dr, int db)
     {
-        if (dr < 0) return;
+        if (dr < 0 || repaint) return;           // all of it is copied at the end of the frame
         Native.GdiFlush();
         int l = dl * cellW, t = dt * cellH;
         IntPtr screen = Native.GetDC(Window);
@@ -660,15 +774,18 @@ unsafe sealed class Eye : IDisposable
         return glyph == 0 ? 0 : glyph | (level * 3 + 2) << 5 | hue << 11 | mode << 19;
     }
 
-    void Blit(byte* src, uint* dst, uint color)
+    void Blit(byte* src, uint* dst, int cell, uint color)
     {
-        uint rb = color & 0xFF00FF, g = color & 0x00FF00;
+        int mode = cell >> 19;
+        uint back = cell == 0 || mode == ModeLids || mode == ModeLashes ? background : Dark;
+        uint rb = color & 0xFF00FF, g = color & 0x00FF00, backRb = back & 0xFF00FF, backG = back & 0x00FF00;
         for (int y = 0; y < cellH; y++, dst += width, src += cellW)
             for (int x = 0; x < cellW; x++)
             {
                 uint a = src[x];
-                dst[x] = a == 0 ? Background
-                    : ((rb * a >> 8) & 0xFF00FF) + ((g * a >> 8) & 0x00FF00) + Background * (a < 96 ? 1u : 0u);
+                if (a == 0) { dst[x] = back; continue; }
+                a += a >> 7;                      // 1..256
+                dst[x] = (rb * a + backRb * (256 - a) >> 8 & 0xFF00FF) | (g * a + backG * (256 - a) >> 8 & 0x00FF00);
             }
     }
 
@@ -684,6 +801,7 @@ unsafe sealed class Eye : IDisposable
         {
             PartStyle style = m < Parts ? s.Parts[m] : null;
             int n = style != null && style.Gradient ? style.Colors.Count : 1;
+            int from = m == ModeLids || m == ModeLashes ? s.Background : 0;      // the skin fades into the background
             for (int h = 0; h < Hues; h++)
             {
                 int color = style == null ? 0xFFFFFF : style.Solid;      // the glint is always white
@@ -694,7 +812,7 @@ unsafe sealed class Eye : IDisposable
                     color = Mix(style.Colors[i], style.Colors[(i + 1) % n], Smooth(f - i));
                 }
                 for (int l = 0; l < Levels; l++)
-                    p[m << 14 | h << 6 | l] = (uint)(l < FullLevel ? Mix(0, color, (l + 1) / (float)FullLevel)
+                    p[m << 14 | h << 6 | l] = (uint)(l < FullLevel ? Mix(from, color, (l + 1) / (float)FullLevel)
                                                                 : Mix(color, 0xFFFFFF, (l + 1 - FullLevel) / 20f));
             }
         }

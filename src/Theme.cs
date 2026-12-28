@@ -63,7 +63,7 @@ static class Theme
 /// <summary>Button filled with a colour or a gradient; may have a cross that removes it (or the Delete key).</summary>
 sealed class Chip : Button
 {
-    public event Action Removed;
+    public event Action Removed, Renamed;
     readonly List<int> colors;
     readonly bool removable;
     bool hover, selected;
@@ -102,7 +102,14 @@ sealed class Chip : Button
     protected override void OnKeyDown(KeyEventArgs e)
     {
         if (removable && e.KeyCode == Keys.Delete) Remove();
+        else if (e.KeyCode == Keys.F2 && Renamed != null) Renamed();
         else base.OnKeyDown(e);
+    }
+
+    protected override void OnMouseUp(MouseEventArgs e)
+    {
+        base.OnMouseUp(e);
+        if (e.Button == MouseButtons.Right && Renamed != null && ClientRectangle.Contains(e.Location)) Renamed();
     }
 
     void Remove() { if (Removed != null) Removed(); }
@@ -138,7 +145,8 @@ sealed class Chip : Button
         if (Text.Length > 0)
         {
             const TextFormatFlags F = TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter |
-                                      TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix;
+                                      TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine;
+            if (removable) all = Rectangle.FromLTRB(Theme.S(4), 0, Cross.Left - 1, Height);      // beside the cross
             all.Offset(1, 1);
             TextRenderer.DrawText(g, Text, Font, all, Color.Black, F);
             all.Offset(-1, -1);
@@ -235,22 +243,65 @@ sealed class Hint : Control
     }
 }
 
-/// <summary>Slider 1..10; works with the arrow keys too.</summary>
+/// <summary>Switch with a text, on or off.</summary>
+sealed class Toggle : CheckBox
+{
+    public Toggle(string text)
+    {
+        SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer, true);
+        Text = text;
+        AutoSize = false;
+        UseMnemonic = false;
+        Cursor = Cursors.Hand;
+    }
+
+    /// <summary>Where the text begins: after the switch.</summary>
+    public static int TextLeft { get { return Theme.S(44); } }
+
+    protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); Invalidate(); }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        Graphics g = e.Graphics;
+        g.Clear(Theme.Back);
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        int h = Theme.S(18), w = Theme.S(34), y = (Height - h) / 2;
+        Color fill = !Checked ? Theme.Card : Enabled ? Theme.Accent : Theme.Line;
+        using (GraphicsPath p = new GraphicsPath())
+        {
+            p.AddArc(1, y, h, h, 90, 180);
+            p.AddArc(w - h, y, h, h, 270, 180);
+            p.CloseFigure();
+            using (Brush b = new SolidBrush(fill)) g.FillPath(b, p);
+            using (Pen q = new Pen(Focused ? Theme.Ink : Checked ? fill : Theme.Dim, Focused ? 2 : 1)) g.DrawPath(q, p);
+        }
+        int r = Theme.S(12), at = Checked ? w - r - Theme.S(3) : Theme.S(4);
+        using (Brush b = new SolidBrush(Checked && Enabled ? Theme.Ink : Theme.Dim)) g.FillEllipse(b, at, y + (h - r) / 2f, r, r);
+        TextRenderer.DrawText(g, Text, Font, new Rectangle(TextLeft, 0, Width - TextLeft, Height), Enabled ? Theme.Ink : Theme.Dim,
+            TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding | (RightToLeft == RightToLeft.Yes ? TextFormatFlags.RightToLeft : 0));
+    }
+}
+
+/// <summary>Slider, 1..10 by default; works with the arrow keys too.</summary>
 sealed class Slider : Control
 {
     public event EventHandler ValueChanged;
-    const int Min = 1, Max = 10;
-    int value = Min;
+    readonly int min, max, step;
+    int value;
 
-    public Slider()
+    public Slider() : this(1, 10, 1) { }
+
+    public Slider(int from, int to, int by)
     {
+        min = from; max = to; step = by;
+        value = min;
         SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer |
                  ControlStyles.Selectable | ControlStyles.ResizeRedraw, true);
         TabStop = true;
         Cursor = Cursors.Hand;
     }
 
-    public int Value { get { return value; } set { this.value = Math.Max(Min, Math.Min(Max, value)); Invalidate(); } }
+    public int Value { get { return value; } set { this.value = Math.Max(min, Math.Min(max, value)); Invalidate(); } }
 
     void Set(int v)
     {
@@ -262,7 +313,7 @@ sealed class Slider : Control
     void Track(MouseEventArgs e)
     {
         int r = Height / 3;
-        Set(Min + (int)Math.Round((e.X - r) * (double)(Max - Min) / (Width - 2 * r)));
+        Set(min + step * (int)Math.Round((e.X - r) * (double)(max - min) / (Width - 2 * r) / step));
     }
 
     protected override void OnMouseDown(MouseEventArgs e) { Focus(); Track(e); }
@@ -278,8 +329,8 @@ sealed class Slider : Control
 
     protected override void OnKeyDown(KeyEventArgs e)
     {
-        if (e.KeyCode == Keys.Left || e.KeyCode == Keys.Down) Set(value - 1);
-        if (e.KeyCode == Keys.Right || e.KeyCode == Keys.Up) Set(value + 1);
+        if (e.KeyCode == Keys.Left || e.KeyCode == Keys.Down) Set(value - step);
+        if (e.KeyCode == Keys.Right || e.KeyCode == Keys.Up) Set(value + step);
         base.OnKeyDown(e);
     }
 
@@ -287,7 +338,7 @@ sealed class Slider : Control
     {
         Graphics g = e.Graphics;
         g.SmoothingMode = SmoothingMode.AntiAlias;
-        int r = Height / 3, y = Height / 2, x = r + (value - Min) * (Width - 2 * r) / (Max - Min);
+        int r = Height / 3, y = Height / 2, x = r + (value - min) * (Width - 2 * r) / (max - min);
         Color on = Enabled ? Color.FromArgb(132, 110, 245) : Theme.Line;
         using (Pen p = new Pen(Theme.Line, Height / 7f)) g.DrawLine(p, r, y, Width - r, y);
         using (Pen p = new Pen(on, Height / 7f)) g.DrawLine(p, r, y, x, y);

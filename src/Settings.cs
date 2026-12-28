@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Reflection;
+using System.Text;
 using System.Threading;
 
 enum FlowMode
@@ -45,10 +46,33 @@ sealed class PartStyle
     public double Period { get { return 36.0 / (Speed + 1); } }
 }
 
+/// <summary>A gradient the user has saved, with an optional name.</summary>
+sealed class SavedGradient
+{
+    public readonly List<int> Colors;
+    string name;
+
+    public SavedGradient(string title, List<int> colors) { Name = title; Colors = colors; }
+
+    /// <summary>Without line breaks and semicolons, which separate the values in settings.ini.</summary>
+    public string Name
+    {
+        get { return name; }
+        set
+        {
+            StringBuilder clean = new StringBuilder();
+            foreach (char c in value) if (clean.Length < Settings.MaxName) clean.Append(char.IsControl(c) || c == ';' || c == '\u2028' || c == '\u2029' ? ' ' : c);
+            if (clean.Length > 0 && char.IsHighSurrogate(clean[clean.Length - 1])) clean.Length--;      // half of an emoji
+            name = clean.ToString().Trim();
+        }
+    }
+}
+
 /// <summary>User settings, stored in settings.ini next to the program.</summary>
 sealed class Settings
 {
-    public const int MaxColors = 8, MaxSaved = 7;
+    public const int MaxColors = 8, MaxSaved = 7, MaxName = 20;
+    public const int MinSize = 40, MaxSize = 150, DarkBackground = 0x07060B;
     const int MaxFileBytes = 16 * 1024;                  // a real file is about 1 KB
 
     static readonly string[] PartKeys = { "iris", "white", "lids", "lashes" };
@@ -58,15 +82,41 @@ sealed class Settings
     public Look Look = Look.Classic;
     public string Language = Lang.Default;
     public List<int> MyColors = new List<int>();                 // colours the user has saved
-    public List<List<int>> MyGradients = new List<List<int>>();  // gradients the user has saved
+    public List<SavedGradient> MyGradients = new List<SavedGradient>();
+
+    // what the eye does by itself; Lively is the main switch for the others
+    public bool Lively, Blinking, Sleeping, Pupil, Around, Clicks;
+    public int BlinkRate;                                // 1..10
+    // the place on the screen: percent of the usual size, shift from the centre -100..100
+    public int Size, ShiftX, ShiftY, Background;
+
+    public Settings()
+    {
+        ResetLife();
+        ResetView();
+    }
+
+    public void ResetLife()
+    {
+        Lively = Blinking = Sleeping = Pupil = Around = true;
+        Clicks = false;
+        BlinkRate = 5;
+    }
+
+    public void ResetView()
+    {
+        Size = 100;
+        ShiftX = ShiftY = 0;
+        Background = DarkBackground;
+    }
 
     /// <summary>Parts of the current look; each look remembers its own colours.</summary>
-    public PartStyle[] Parts { get { return styles[(int)Look]; } }
+    public PartStyle[] Parts { get { return styles[(int)Look]; } set { styles[(int)Look] = value; } }
 
     /// <summary>Default colours for the current look; the language and saved colours stay.</summary>
     public void ResetLook() { styles[(int)Look] = Defaults(Look); }
 
-    static PartStyle[] Defaults(Look look)
+    public static PartStyle[] Defaults(Look look)
     {
         switch (look)
         {
@@ -105,9 +155,12 @@ sealed class Settings
         get { return Path.Combine(Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location), "settings.ini"); }
     }
 
-    public static Settings Load()
+    public static bool HasFile { get { return File.Exists(FilePath); } }
+
+    public static Settings Load() { return Load(FilePath); }
+
+    public static Settings Load(string path)
     {
-        string path = FilePath;
         for (int attempt = 0; ; attempt++)
         {
             try
@@ -151,13 +204,28 @@ sealed class Settings
             }
         if (map.TryGetValue("look", out v) && Enum.TryParse(v, out look) && Enum.IsDefined(typeof(Look), look)) s.Look = look;
         if (map.TryGetValue("language", out v) && Lang.Exists(v)) s.Language = v;
+        ReadSwitch(map, "lively", ref s.Lively);
+        ReadSwitch(map, "blink", ref s.Blinking);
+        ReadSwitch(map, "sleep", ref s.Sleeping);
+        ReadSwitch(map, "pupil", ref s.Pupil);
+        ReadSwitch(map, "around", ref s.Around);
+        ReadSwitch(map, "click", ref s.Clicks);
+        ReadNumber(map, "blink.rate", 1, 10, ref s.BlinkRate);
+        ReadNumber(map, "size", MinSize, MaxSize, ref s.Size);
+        ReadNumber(map, "x", -100, 100, ref s.ShiftX);
+        ReadNumber(map, "y", -100, 100, ref s.ShiftY);
+        ReadColor(map, "background", ref s.Background);
         if (map.TryGetValue("my.colors", out v)) s.MyColors = ColorList(v, MaxSaved);
         if (map.TryGetValue("my.gradients", out v))
-            foreach (string g in v.Split(';'))
+        {
+            string names;
+            string[] gradients = v.Split(';'), titles = map.TryGetValue("my.names", out names) ? names.Split(';') : new string[0];
+            for (int i = 0; i < gradients.Length && s.MyGradients.Count < MaxSaved; i++)
             {
-                List<int> list = ColorList(g, MaxColors);
-                if (list.Count > 1 && s.MyGradients.Count < MaxSaved) s.MyGradients.Add(list);
+                List<int> list = ColorList(gradients[i], MaxColors);
+                if (list.Count > 1) s.MyGradients.Add(new SavedGradient(i < titles.Length ? titles[i] : "", list));
             }
+        }
         return s;
     }
 
@@ -184,13 +252,26 @@ sealed class Settings
     static void ReadFlow(Dictionary<string, string> map, string prefix, PartStyle p)
     {
         string v;
-        int n;
         FlowMode m;
         if (map.TryGetValue(prefix + "mode", out v) && Enum.TryParse(v, out m) && Enum.IsDefined(typeof(FlowMode), m)) p.Mode = m;
-        if (map.TryGetValue(prefix + "speed", out v) && int.TryParse(v, out n)) p.Speed = Math.Max(1, Math.Min(10, n));
+        ReadNumber(map, prefix + "speed", 1, 10, ref p.Speed);
         if (!map.TryGetValue(prefix + "colors", out v)) return;
         List<int> list = ColorList(v, MaxColors);
         if (list.Count > 0) p.Colors = list;
+    }
+
+    static void ReadSwitch(Dictionary<string, string> map, string key, ref bool target)
+    {
+        string v;
+        if (map.TryGetValue(key, out v) && (v == "0" || v == "1")) target = v == "1";
+    }
+
+    static void ReadNumber(Dictionary<string, string> map, string key, int min, int max, ref int target)
+    {
+        string v;
+        int n;
+        if (map.TryGetValue(key, out v) && int.TryParse(v, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out n))
+            target = Math.Max(min, Math.Min(max, n));
     }
 
     static void ReadColor(Dictionary<string, string> map, string key, ref int target)
@@ -219,6 +300,17 @@ sealed class Settings
         List<string> lines = new List<string>();
         lines.Add("language=" + Language);
         lines.Add("look=" + Look);
+        lines.Add("lively=" + (Lively ? 1 : 0));
+        lines.Add("blink=" + (Blinking ? 1 : 0));
+        lines.Add("blink.rate=" + BlinkRate);
+        lines.Add("sleep=" + (Sleeping ? 1 : 0));
+        lines.Add("pupil=" + (Pupil ? 1 : 0));
+        lines.Add("around=" + (Around ? 1 : 0));
+        lines.Add("click=" + (Clicks ? 1 : 0));
+        lines.Add("size=" + Size);
+        lines.Add("x=" + ShiftX.ToString(CultureInfo.InvariantCulture));
+        lines.Add("y=" + ShiftY.ToString(CultureInfo.InvariantCulture));
+        lines.Add("background=" + Background.ToString("X6"));
         for (int l = 0; l < LookKeys.Length; l++)
             for (int i = 0; i < PartKeys.Length; i++)
             {
@@ -231,7 +323,8 @@ sealed class Settings
                 lines.Add(k + "speed=" + p.Speed);
             }
         lines.Add("my.colors=" + ColorText(MyColors));
-        lines.Add("my.gradients=" + string.Join(";", MyGradients.ConvertAll<string>(ColorText)));
+        lines.Add("my.gradients=" + string.Join(";", MyGradients.ConvertAll(delegate(SavedGradient g) { return ColorText(g.Colors); })));
+        lines.Add("my.names=" + string.Join(";", MyGradients.ConvertAll(delegate(SavedGradient g) { return g.Name; })));
         return string.Join("\r\n", lines) + "\r\n";
     }
 

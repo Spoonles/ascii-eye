@@ -12,11 +12,16 @@ using System.Windows.Forms;
 sealed class SettingsWindow : Form
 {
     public const string Caption = "ASCII Eye";
-    const int W = 460, H = 712, Edge = 24, Inner = W - 2 * Edge;
+    const int W = 460, H = 746, Edge = 24, Inner = W - 2 * Edge;
 
     static readonly int[] SolidColors =
     {
         0xE53935, 0xFF8A1F, 0xFFD93B, 0x34C759, 0x1FD1C1, 0x2F80FF, 0x9646FF, 0xFF3EAC, 0xFFFFFF, 0x8E93A3
+    };
+
+    static readonly int[] Backgrounds =
+    {
+        Settings.DarkBackground, 0x000000, 0x0B1533, 0x1B0E33, 0x0C2A2A, 0x10261A, 0x331014, 0x33240E, 0x2B2B33, 0x5A5568
     };
 
     static readonly string[] ReadyNames = { "rainbow", "neon", "ocean", "fire", "forest", "ice" };
@@ -36,14 +41,20 @@ sealed class SettingsWindow : Form
     readonly Panel preview = new Panel();
 
     // recreated by BuildControls when the language changes
-    RadioButton[] tabs, kinds, modes;
+    Panel[] pages;                  // colours, liveliness, place and background, style code
+    RadioButton[] pageTabs, tabs, kinds, modes;
     Panel solidPage, gradientPage, solidRow, myColorRow, colorRow, myGradientRow;
-    Chip current;
-    Label hint, footer, speedLabel;
-    Slider speed;
+    Panel backRow;
+    Chip current, currentBack;
+    Label hint, footer, speedLabel, oftenLabel, sizeLabel, codeError;
+    Slider speed, often, size, shiftX, shiftY;
+    Toggle lively, blink, sleep, pupil, around, click;
+    TextBox code;
+    Button undo;
     DarkCombo looks, languages;
 
-    int part;                       // the part of the eye being edited
+    int page, part;                 // the open page and the part of the eye being edited
+    string before;                  // style code to go back to after pasting another one
     double last, saved;             // time of the last frame and of the last saving
     Eye eye;
     bool loading;
@@ -81,7 +92,7 @@ sealed class SettingsWindow : Form
         preview.SetBounds(0, 0, S(W), S(204));
         preview.Paint += delegate(object o, PaintEventArgs e)
         {
-            if (eye == null) return;
+            if (eye == null || eye.Stale) return;       // a stale eye is about to paint itself
             IntPtr hdc = e.Graphics.GetHdc();
             eye.PaintAll(hdc);
             e.Graphics.ReleaseHdc(hdc);
@@ -128,10 +139,14 @@ sealed class SettingsWindow : Form
 
     void CreateEye()
     {
-        if (eye != null) eye.Dispose();
+        Eye old = eye;
         Native.RECT r = PreviewArea();
         eye = Eye.Create(preview.Handle, r, r, settings.Look == Look.Classic ? Math.Max(5, S(6)) : Math.Max(3, S(3)));
-        preview.Invalidate();
+        if (old != null)
+        {
+            if (eye != null) eye.Continue(old);
+            old.Dispose();
+        }
     }
 
     Native.RECT PreviewArea()
@@ -149,7 +164,7 @@ sealed class SettingsWindow : Form
         if (eye == null || WindowState == FormWindowState.Minimized) return;
         Native.POINT p;
         bool have = Native.GetCursorPos(out p) && !looks.DroppedDown;      // while looks are being tried the eye faces you
-        eye.Frame(now, dt, p, have);
+        eye.Frame(now, dt, p, have, Eye.Clicks && Native.MousePressed());
     }
 
     // ---------- state ----------
@@ -189,6 +204,16 @@ sealed class SettingsWindow : Form
         kinds[Style.Gradient ? 1 : 0].Checked = true;
         modes[(int)Style.Mode].Checked = true;
         speed.Value = Style.Speed;
+        lively.Checked = settings.Lively;
+        blink.Checked = settings.Blinking;
+        sleep.Checked = settings.Sleeping;
+        pupil.Checked = settings.Pupil;
+        around.Checked = settings.Around;
+        click.Checked = settings.Clicks;
+        often.Value = settings.BlinkRate;
+        size.Value = settings.Size;
+        shiftX.Value = settings.ShiftX;
+        shiftY.Value = settings.ShiftY;
         loading = false;
         FillRows();
         Describe();
@@ -202,6 +227,13 @@ sealed class SettingsWindow : Form
         speed.Enabled = Style.Animated;
         speedLabel.ForeColor = Style.Animated ? Theme.Ink : Theme.Dim;
         current.SetColor(Style.Solid);
+        currentBack.SetColor(settings.Background);
+        foreach (Chip c in backRow.Controls) c.Selected = (int)c.Tag == settings.Background;
+        foreach (Toggle t in new[] { blink, sleep, pupil, around, click }) t.Enabled = settings.Lively;
+        often.Enabled = settings.Lively && settings.Blinking;
+        oftenLabel.ForeColor = often.Enabled ? Theme.Ink : Theme.Dim;
+        sizeLabel.Text = Lang.T("size") + "  " + settings.Size + "%";
+        code.Text = StyleCode.Make(settings);
         foreach (Panel row in new[] { solidRow, myColorRow })
             foreach (Control c in row.Controls)
                 if (c is Chip) ((Chip)c).Selected = (int)c.Tag == Style.Solid;
@@ -243,23 +275,48 @@ sealed class SettingsWindow : Form
         Clear(myGradientRow);
         for (int i = 0; i < settings.MyGradients.Count; i++)
         {
-            List<int> saved = settings.MyGradients[i];
-            Chip c = Place(myGradientRow, new Chip(saved, true), i, 8);
-            c.Click += delegate { UseGradient(saved); };
+            SavedGradient saved = settings.MyGradients[i];
+            Chip c = Slot(new Chip(saved.Colors, true), i);
+            c.Font = ChipFont();
+            c.Text = saved.Name;
+            if (saved.Name.Length > 0) c.AccessibleName = saved.Name;
+            c.Click += delegate { UseGradient(saved.Colors); };
+            c.Renamed += delegate
+            {
+                string name;
+                if (!NameDialog.Ask(this, saved.Name, saved.Colors, out name)) return;
+                saved.Name = name;
+                Changed();
+                Refill();
+            };
             c.Removed += delegate { settings.MyGradients.Remove(saved); Changed(); Refill(); };
         }
         if (settings.MyGradients.Count < Settings.MaxSaved)
-            AddButton(myGradientRow, settings.MyGradients.Count, "mygradients", delegate
+            Slot(AddButton(myGradientRow, 0, "mygradients", delegate
             {
-                settings.MyGradients.Add(new List<int>(colors));
+                string name;
+                List<int> copy = new List<int>(colors);
+                if (!NameDialog.Ask(this, "", copy, out name)) return;
+                settings.MyGradients.Add(new SavedGradient(name, copy));
                 Changed();
                 Refill();
-            }).Enabled = colors.Count > 1;
+            }), settings.MyGradients.Count).Enabled = colors.Count > 1;
 
         // painted right away, otherwise the rows stay empty for a moment
         foreach (Panel row in new[] { myColorRow, colorRow, myGradientRow })
             foreach (Control c in row.Controls) c.Update();
     }
+
+    /// <summary>Saved gradients stand in two lines of four: there has to be room for the names.</summary>
+    T Slot<T>(T c, int index) where T : Control
+    {
+        int gap = S(4), height = (myGradientRow.Height - gap) / 2;
+        Place(myGradientRow, c, index % 4, 4);
+        c.SetBounds(c.Left, index / 4 * (height + gap), c.Width, height);
+        return c;
+    }
+
+    static Font ChipFont() { return new Font(Theme.Text.FontFamily, 11f * Theme.Scale, FontStyle.Bold, GraphicsUnit.Pixel); }
 
     /// <summary>Rebuilds the rows later: a button must not be destroyed inside its own click.</summary>
     void Refill() { BeginInvoke(new MethodInvoker(delegate { FillRows(); Describe(); })); }
@@ -296,6 +353,14 @@ sealed class SettingsWindow : Form
     {
         SuspendLayout();
         for (int i = Controls.Count - 1; i >= 0; i--) if (Controls[i] != preview) Controls[i].Dispose();
+        pageTabs = Radios(this, 252, 32, new[] { "colors", "lively", "view", "code" }, ShowPage);
+        pages = new Panel[4];
+        for (int i = 0; i < pages.Length; i++)
+        {
+            pages[i] = new Panel();
+            pages[i].SetBounds(0, S(294), S(W), S(376));
+            Controls.Add(pages[i]);
+        }
 
         Label eyeLabel = Title(this, "eye", 218);
         eyeLabel.Width = S(100);
@@ -312,8 +377,8 @@ sealed class SettingsWindow : Form
         looks.DropDownClosed += delegate { BeginInvoke(new MethodInvoker(ChooseLook)); };
         looks.SelectionChangeCommitted += delegate { BeginInvoke(new MethodInvoker(ChooseLook)); };
         Controls.Add(looks);
-        tabs = Radios(this, 258, 36, new[] { "iris", "white", "lids", "lashes" }, delegate(int i) { part = i; Sync(); });
-        kinds = Radios(this, 308, 32, new[] { "solid", "gradient" }, delegate(int i) { Style.Gradient = i == 1; Changed(); });
+        tabs = Radios(pages[0], 0, 34, new[] { "iris", "white", "lids", "lashes" }, delegate(int i) { part = i; Sync(); });
+        kinds = Radios(pages[0], 42, 32, new[] { "solid", "gradient" }, delegate(int i) { Style.Gradient = i == 1; Changed(); });
 
         solidPage = Page();
         Title(solidPage, "color", 0);
@@ -325,14 +390,7 @@ sealed class SettingsWindow : Form
             c.Tag = rgb;
             c.Click += delegate { Style.Solid = rgb; Changed(); };
         }
-        current = new Chip(0, false);
-        current.SetBounds(S(Edge), S(78), S(60), S(36));
-        current.Click += delegate { EditSolid(); };
-        solidPage.Controls.Add(current);
-        Button palette = Theme.MakeButton(Lang.T("palette"));
-        palette.SetBounds(S(Edge + 68), S(78), S(Inner - 68), S(36));
-        palette.Click += delegate { EditSolid(); };
-        solidPage.Controls.Add(palette);
+        current = PaletteRow(solidPage, 78, EditSolid);
         Explain(Title(solidPage, "mycolors", 134), "tip.saved");
         myColorRow = Row(solidPage, 158, 36);
 
@@ -340,38 +398,42 @@ sealed class SettingsWindow : Form
         modes = Radios(gradientPage, 0, 32, new[] { "together", "turn", "still" }, delegate(int i) { Style.Mode = (FlowMode)i; Changed(); }, Inner - 25);
         string[] about = { "together", "turn", "still" };
         AddHint(gradientPage, W - Edge - 17, 8, string.Join("\n", Array.ConvertAll(about, delegate(string k) { return Lang.T(k) + " – " + Lang.T("tip." + k); })));
-        Title(gradientPage, "colors", 44).Width = S(110);
-        hint = MakeLabel(gradientPage, Lang.T("one"), Edge + 112, 46, Inner - 112);
+        Title(gradientPage, "colors", 40).Width = S(110);
+        hint = MakeLabel(gradientPage, Lang.T("one"), Edge + 112, 42, Inner - 112);
         Theme.Fit(hint, S(6));
-        colorRow = Row(gradientPage, 68, 36);
-        Title(gradientPage, "ready", 116);
-        Panel ready = Row(gradientPage, 140, 28);
+        colorRow = Row(gradientPage, 62, 34);
+        Title(gradientPage, "ready", 104);
+        Panel ready = Row(gradientPage, 126, 28);
         for (int i = 0; i < ReadyColors.Length; i++)
         {
             int[] colors = ReadyColors[i];
             Chip c = Place(ready, new Chip(new List<int>(colors), false), i, ReadyColors.Length);
             c.Text = c.AccessibleName = Lang.T(ReadyNames[i]);
-            c.Font = new Font(Font.FontFamily, 11f * Theme.Scale, FontStyle.Bold, GraphicsUnit.Pixel);
+            c.Font = ChipFont();
             Theme.Fit(c, S(4));
             c.Click += delegate { UseGradient(colors); };
         }
-        Explain(Title(gradientPage, "mygradients", 180), "tip.saved");
-        myGradientRow = Row(gradientPage, 204, 28);
-        speedLabel = Title(gradientPage, "speed", 250);
+        Explain(Title(gradientPage, "mygradients", 162), "tip.gradients");
+        myGradientRow = Row(gradientPage, 184, 60);
+        speedLabel = Title(gradientPage, "speed", 258);
         speedLabel.Width = S(150);
         Theme.Fit(speedLabel, S(6));
         Explain(speedLabel, "tip.speed");
         speed = new Slider();
         speed.AccessibleName = Lang.T("speed");
-        speed.SetBounds(S(200), S(246), S(W - Edge - 200), S(28));
+        speed.SetBounds(S(200), S(254), S(W - Edge - 200), S(28));
         speed.ValueChanged += delegate { Style.Speed = speed.Value; Changed(); };
         gradientPage.Controls.Add(speed);
+
+        BuildLife(pages[1]);
+        BuildView(pages[2]);
+        BuildCode(pages[3]);
 
         languages = new DarkCombo();
         languages.Font = new Font(Font.FontFamily, 14.5f * Theme.Scale, GraphicsUnit.Pixel);
         languages.AccessibleName = "Language";
         languages.MaxDropDownItems = 14;
-        languages.SetBounds(S(Edge), S(645), S(128), S(30));
+        languages.SetBounds(S(Edge), S(679), S(128), S(30));
         List<KeyValuePair<string, string>> all = Lang.All();
         foreach (KeyValuePair<string, string> l in all)
         {
@@ -387,15 +449,184 @@ sealed class SettingsWindow : Form
         };
         Controls.Add(languages);
         Command("startup", 156, 132, delegate { Program.OpenStartupApps(); });
-        Command("reset", 316, 98, delegate { settings.ResetLook(); Sync(); Changed(); });
-        AddHint(this, 291, 650, Lang.T("tip.startup"));
-        AddHint(this, 419, 650, Lang.T("tip.reset"));
+        Command("reset", 316, 98, delegate { ResetPage(); });
+        AddHint(this, 291, 684, Lang.T("tip.startup"));
+        AddHint(this, 419, 684, Lang.T("tip.reset"));
         Version v = Assembly.GetExecutingAssembly().GetName().Version;
-        footer = MakeLabel(this, Caption + " " + v.Major + "." + v.Minor + "  ·  open source, MIT", Edge, 686, Inner);
+        footer = MakeLabel(this, Caption + " " + v.Major + "." + v.Minor + "  ·  open source, MIT", Edge, 720, Inner);
 
         if (Lang.T("dir") == "rtl") RightToLeftText(this);
+        loading = true;
+        pageTabs[page].Checked = true;
+        loading = false;
+        ShowPage(page);
         Sync();
         ResumeLayout();
+    }
+
+    void ShowPage(int index)
+    {
+        page = index;
+        for (int i = 0; i < pages.Length; i++) pages[i].Visible = i == index;
+    }
+
+    void ResetPage()
+    {
+        if (page == 1) settings.ResetLife();
+        else if (page == 2) settings.ResetView();
+        else settings.ResetLook();
+        Sync();
+        Changed();
+    }
+
+    void BuildLife(Panel p)
+    {
+        lively = Switch(p, "lively", 0, 0, delegate(bool on) { settings.Lively = on; });
+        lively.Font = Theme.Strong;
+        blink = Switch(p, "blink", 24, 42, delegate(bool on) { settings.Blinking = on; });
+        oftenLabel = Title(p, "often", 84);
+        oftenLabel.SetBounds(S(Edge + 24) + Toggle.TextLeft, S(84), S(130), S(22));
+        oftenLabel.Font = Theme.Text;
+        Theme.Fit(oftenLabel, S(6));
+        often = Bar(p, "often", 1, 10, 1, 230, 80, delegate(int v) { settings.BlinkRate = v; });
+        sleep = Switch(p, "sleep", 24, 118, delegate(bool on) { settings.Sleeping = on; });
+        pupil = Switch(p, "pupil", 24, 156, delegate(bool on) { settings.Pupil = on; });
+        around = Switch(p, "around", 24, 194, delegate(bool on) { settings.Around = on; });
+        click = Switch(p, "click", 24, 232, delegate(bool on) { settings.Clicks = on; });
+    }
+
+    void BuildView(Panel p)
+    {
+        sizeLabel = Title(p, "size", 4);
+        sizeLabel.Width = S(170);
+        size = Bar(p, "size", Settings.MinSize, Settings.MaxSize, 5, 200, 0, delegate(int v) { settings.Size = v; });
+        string[] names = { "horizontal", "vertical" };
+        for (int i = 0; i < names.Length; i++)
+        {
+            Label l = Title(p, names[i], 46 + 42 * i);
+            l.Width = S(170);
+            Theme.Fit(l, S(6));
+        }
+        shiftX = Bar(p, "horizontal", -100, 100, 5, 200, 42, delegate(int v) { settings.ShiftX = v; });
+        shiftY = Bar(p, "vertical", -100, 100, 5, 200, 84, delegate(int v) { settings.ShiftY = v; });
+
+        Title(p, "background", 136);
+        backRow = Row(p, 160, 36);
+        for (int i = 0; i < Backgrounds.Length; i++)
+        {
+            int rgb = Backgrounds[i];
+            Chip c = Place(backRow, new Chip(rgb, false), i, Backgrounds.Length);
+            c.Tag = rgb;
+            c.Click += delegate { settings.Background = rgb; Changed(); };
+        }
+        currentBack = PaletteRow(p, 206, delegate { Edit(settings.Background, delegate(int v) { settings.Background = v; }); });
+    }
+
+    void BuildCode(Panel p)
+    {
+        Explain(Title(p, "code", 0), "tip.code");
+        code = new TextBox();
+        code.Multiline = code.ReadOnly = true;
+        code.WordWrap = true;
+        code.BorderStyle = BorderStyle.FixedSingle;
+        code.BackColor = Theme.Card;
+        code.ForeColor = Theme.Ink;
+        code.Font = new Font("Consolas", 14f * Theme.Scale, GraphicsUnit.Pixel);
+        code.AccessibleName = Lang.T("code");
+        code.SetBounds(S(Edge), S(28), S(Inner), S(118));
+        code.GotFocus += delegate { BeginInvoke(new MethodInvoker(code.SelectAll)); };
+        p.Controls.Add(code);
+
+        Panel row = Row(p, 156, 38);
+        Button copy = Theme.MakeButton(Lang.T("copy")), paste = Theme.MakeButton(Lang.T("paste"));
+        undo = Theme.MakeButton(Lang.T("undo"));
+        Button[] all = { copy, paste, undo };
+        for (int i = 0; i < all.Length; i++) { Place(row, all[i], i, all.Length); Theme.Fit(all[i], S(14)); }
+        undo.Visible = before != null;
+        codeError = MakeLabel(p, "", Edge, 204, Inner);
+        codeError.Height = S(60);
+        copy.Click += delegate
+        {
+            string text = StyleCode.Make(settings);
+            codeError.Text = "";
+            if (UseClipboard(delegate { Clipboard.SetDataObject(text, true, 5, 50); })) Done(copy);
+        };
+        paste.Click += delegate
+        {
+            string text = null, old = StyleCode.Make(settings);
+            if (!UseClipboard(delegate { text = Clipboard.GetText(); })) return;
+            bool ok = StyleCode.Apply(settings, text);
+            codeError.Text = ok ? "" : Lang.T("badcode");
+            if (!ok) return;
+            before = old;
+            undo.Visible = true;
+            Sync();
+            Changed();
+            Done(paste);
+        };
+        undo.Click += delegate
+        {
+            StyleCode.Apply(settings, before);
+            before = null;
+            undo.Visible = false;
+            Sync();
+            Changed();
+        };
+    }
+
+    /// <summary>Another program may hold the clipboard at this moment.</summary>
+    bool UseClipboard(Action work)
+    {
+        try { work(); return true; }
+        catch (System.Runtime.InteropServices.ExternalException ex) { codeError.Text = ex.Message; return false; }
+    }
+
+    /// <summary>Shows a check mark on the button for a moment.</summary>
+    static void Done(Button b)
+    {
+        string text = b.Text;
+        if (text == "\u2713") return;
+        b.Text = "\u2713";
+        Timer t = new Timer();
+        t.Interval = 1200;
+        t.Tick += delegate { t.Dispose(); if (!b.IsDisposed) b.Text = text; };
+        t.Start();
+    }
+
+    /// <summary>A switch with its explanation.</summary>
+    Toggle Switch(Panel p, string key, int indent, int y, Action<bool> set)
+    {
+        Toggle t = new Toggle(Lang.T(key));
+        t.SetBounds(S(Edge + indent), S(y), S(Inner - indent - 28), S(28));
+        t.CheckedChanged += delegate { if (loading) return; set(t.Checked); Changed(); };
+        p.Controls.Add(t);
+        Theme.Fit(t, Toggle.TextLeft);
+        AddHint(p, W - Edge - 17, y + 5, Lang.T("tip." + key));
+        return t;
+    }
+
+    Slider Bar(Panel p, string key, int min, int max, int step, int x, int y, Action<int> set)
+    {
+        Slider s = new Slider(min, max, step);
+        s.AccessibleName = Lang.T(key);
+        s.SetBounds(S(x), S(y), S(W - Edge - x), S(28));
+        s.ValueChanged += delegate { set(s.Value); Changed(); };
+        p.Controls.Add(s);
+        return s;
+    }
+
+    /// <summary>The chosen colour and the button that opens the palette.</summary>
+    static Chip PaletteRow(Panel p, int y, Action open)
+    {
+        Chip chip = new Chip(0, false);
+        chip.SetBounds(S(Edge), S(y), S(60), S(36));
+        chip.Click += delegate { open(); };
+        p.Controls.Add(chip);
+        Button palette = Theme.MakeButton(Lang.T("palette"));
+        palette.SetBounds(S(Edge + 68), S(y), S(Inner - 68), S(36));
+        palette.Click += delegate { open(); };
+        p.Controls.Add(palette);
+        return chip;
     }
 
     /// <summary>Shows a look in the preview only.</summary>
@@ -450,8 +681,8 @@ sealed class SettingsWindow : Form
     Panel Page()
     {
         Panel p = new Panel();
-        p.SetBounds(0, S(354), S(W), S(280));
-        Controls.Add(p);
+        p.SetBounds(0, S(86), S(W), S(290));
+        pages[0].Controls.Add(p);
         return p;
     }
 
@@ -523,7 +754,7 @@ sealed class SettingsWindow : Form
     void Command(string key, int x, int w, EventHandler click)
     {
         Button b = Theme.MakeButton(Lang.T(key));
-        b.SetBounds(S(x), S(642), S(w), S(32));
+        b.SetBounds(S(x), S(676), S(w), S(32));
         b.Click += click;
         Controls.Add(b);
         Theme.Fit(b, S(18));             // after adding: only then the button has the font of the window

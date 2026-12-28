@@ -5,24 +5,23 @@ using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Threading;
-using Microsoft.Win32;
 
 [assembly: AssemblyTitle("ASCII Eye")]            // the name Task Manager shows
 [assembly: AssemblyProduct("ASCII Eye")]
 [assembly: AssemblyDescription("Live wallpaper: an eye made of characters that follows your cursor")]
 [assembly: AssemblyCompany("ASCII Eye")]
-[assembly: AssemblyVersion("1.4.0.0")]
-[assembly: AssemblyFileVersion("1.4.0.0")]
+[assembly: AssemblyVersion("1.5.0.0")]
+[assembly: AssemblyFileVersion("1.5.0.0")]
 
 static class Program
 {
-    const string AppName = "AsciiEye";
-    const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
-    const string ControllerClass = "AsciiEyeController";
+    public const string ControllerClass = "AsciiEyeController";
+    const string SettingsMode = "--settings";
     const string WallClass = "AsciiEyeWallpaper";
 
     const int ActiveFps = 60;   // the cursor moves or the eye blinks
     const int IdleFps = 30;     // only the gradient changes
+    const int SleepFps = 10;    // only watching for the mouse
 
     static readonly Guid DisplayState = new Guid("6fe69556-704a-47a0-8f24-c28d936fda47"); // GUID_CONSOLE_DISPLAY_STATE
 
@@ -37,14 +36,22 @@ static class Program
     {
         Native.OnlySystemDlls();
         string mode = args.Length > 0 ? args[0].ToLowerInvariant() : "";
-        if (mode == "--install") return Install();
-        if (mode == "--uninstall") return Uninstall();
+        if (mode == "--install") return Setup.InstallQuietly(args.Length > 1 ? args[1] : null);
+        if (mode == "--uninstall") return Setup.Uninstall();
+        if (mode == "--remove") return Setup.Remove();
 
         if (mode == "--background")          // wallpaper only, this is how startup runs it
         {
             bool first;
             using (new Mutex(true, @"Local\AsciiEye.SingleInstance", out first))
                 if (first) Run();
+            return 0;
+        }
+
+        // a freshly downloaded program offers to install itself; a settings file next to it means it is used without that
+        if (mode != SettingsMode && !Setup.Installed && !Settings.HasFile)
+        {
+            if (Setup.Offer()) Start(SettingsMode);
             return 0;
         }
 
@@ -55,7 +62,7 @@ static class Program
         {
             if (only) { SettingsWindow.Open(); return 0; }
             uint pid;
-            IntPtr open = OwnWindow(null, SettingsWindow.Caption, out pid);
+            IntPtr open = Setup.OwnWindow(null, SettingsWindow.Caption, out pid);
             if (open == IntPtr.Zero) return 0;
             Native.ShowWindow(open, 9);
             Native.SetForegroundWindow(open);
@@ -79,98 +86,6 @@ static class Program
         string taskmgr = Path.Combine(Environment.SystemDirectory, "taskmgr.exe");
         try { Process.Start(new ProcessStartInfo(taskmgr, "/0 /startup") { UseShellExecute = true }); }
         catch (System.ComponentModel.Win32Exception) { }   // the user declined the UAC prompt
-    }
-
-    // ---------- install and startup ----------
-
-    static string InstallDir
-    {
-        get
-        {
-            return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                                "Programs", AppName);
-        }
-    }
-
-    static int Install()
-    {
-        CloseRunning();
-        string self = Assembly.GetExecutingAssembly().Location;
-        string target = Path.Combine(InstallDir, AppName + ".exe");
-        Directory.CreateDirectory(InstallDir);
-        if (!string.Equals(self, target, StringComparison.OrdinalIgnoreCase)) File.Copy(self, target, true);
-        // .NET obeys this file even before Main and it can load foreign code, so a planted one is replaced with an empty one
-        File.WriteAllText(target + ".config", "<configuration/>");
-
-        // An ordinary startup entry. Task Manager stores its on/off switch separately,
-        // so reinstalling does not override the user's choice.
-        using (RegistryKey k = Registry.CurrentUser.CreateSubKey(RunKey))
-            k.SetValue(AppName, "\"" + target + "\" --background");
-        File.Delete(Path.Combine(Path.GetDirectoryName(ShortcutPath), "ASCII \u041E\u043A\u043E.lnk"));   // shortcut of version 1.0
-        Shortcut(target);
-
-        Process.Start(new ProcessStartInfo(target) { UseShellExecute = true });
-        return 0;
-    }
-
-    static int Uninstall()
-    {
-        CloseRunning();
-        using (RegistryKey k = Registry.CurrentUser.CreateSubKey(RunKey))
-            k.DeleteValue(AppName, false);
-        File.Delete(ShortcutPath);
-        return 0;
-    }
-
-    static string ShortcutPath
-    {
-        get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "ASCII Eye.lnk"); }
-    }
-
-    /// <summary>Start menu shortcut, so the app can be found by search.</summary>
-    static void Shortcut(string target)
-    {
-        dynamic shell = Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell"));
-        dynamic link = shell.CreateShortcut(ShortcutPath);
-        link.TargetPath = target;
-        link.Description = "An eye made of characters on your desktop";
-        link.Save();
-    }
-
-    static void CloseRunning()
-    {
-        CloseWindow(null, SettingsWindow.Caption);
-        CloseWindow(null, "ASCII \u041E\u043A\u043E \u2014 \u043D\u0430\u043B\u0430\u0448\u0442\u0443\u0432\u0430\u043D\u043D\u044F");   // window title of version 1.0
-        CloseWindow(ControllerClass, null);
-    }
-
-    /// <summary>Finds a window of this very app: another program may use the same title.</summary>
-    static IntPtr OwnWindow(string cls, string title, out uint pid)
-    {
-        IntPtr h = IntPtr.Zero;
-        pid = 0;
-        while ((h = Native.FindWindowEx(IntPtr.Zero, h, cls, title)) != IntPtr.Zero)
-        {
-            Native.GetWindowThreadProcessId(h, out pid);
-            try
-            {
-                using (Process p = Process.GetProcessById((int)pid))
-                    if (string.Equals(p.ProcessName, AppName, StringComparison.OrdinalIgnoreCase)) return h;
-            }
-            catch (ArgumentException) { }           // the process has just exited
-            catch (InvalidOperationException) { }
-        }
-        return IntPtr.Zero;
-    }
-
-    static void CloseWindow(string cls, string title)
-    {
-        uint pid;
-        IntPtr h = OwnWindow(cls, title, out pid);
-        if (h == IntPtr.Zero) return;
-        Native.PostMessage(h, Native.WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
-        try { using (Process p = Process.GetProcessById((int)pid)) p.WaitForExit(5000); }
-        catch (ArgumentException) { }   // already exited
     }
 
     // ---------- main loop ----------
@@ -201,7 +116,7 @@ static class Program
         if (timer == IntPtr.Zero) timer = Native.CreateWaitableTimerEx(IntPtr.Zero, null, 0, 0x1F0003);
 
         Stopwatch clock = Stopwatch.StartNew();
-        double last = 0, next = 0, nextCoverCheck = 0;
+        double last = 0, next = 0, nextCoverCheck = 0, collect = double.MaxValue;
         Native.MSG msg;
 
         while (!quit)
@@ -219,7 +134,12 @@ static class Program
                 reloaded = false;
                 if (rebuild) Build();
 
-                bool stopped = paused || locked || displayOff || eyes.Count == 0;
+                bool stale = false;
+                foreach (Eye e in eyes) stale |= e.Stale;
+                if (stale) collect = now + 3;
+                else if (now > collect) { collect = double.MaxValue; GC.Collect(); }       // drops the tables of replaced eyes
+
+                bool stopped = paused && !stale || locked || displayOff || eyes.Count == 0;     // a paused eye still shows new settings
                 double delay = 1.0;
                 if (!stopped)
                 {
@@ -231,14 +151,15 @@ static class Program
                     Native.POINT cur;
                     bool haveCursor = Native.GetCursorPos(out cur);
                     float dt = (float)Math.Min(now - last, 0.1);
-                    bool visible = false, active = false;
+                    bool visible = false, active = false, asleep = true, click = Eye.Clicks && Native.MousePressed();
                     for (int i = 0; i < eyes.Count; i++)
                     {
                         if (eyes[i].Covered && !eyes[i].Stale) continue;   // a covered eye is drawn once after a change
                         visible = true;
-                        active |= eyes[i].Frame(now, dt, cur, haveCursor);
+                        active |= eyes[i].Frame(now, dt, cur, haveCursor, click);
+                        asleep &= eyes[i].Asleep;
                     }
-                    delay = !visible ? 0.4 : active ? 1.0 / ActiveFps : 1.0 / IdleFps;
+                    delay = !visible ? 0.4 : active ? 1.0 / ActiveFps : asleep ? 1.0 / SleepFps : 1.0 / IdleFps;
                 }
                 last = now;
                 next = Math.Max(next + delay, now + delay * 0.5);
@@ -256,7 +177,7 @@ static class Program
         Native.DestroyWindow(controller);
     }
 
-    /// <summary>Returns true if the look has changed: the other look needs a different grid.</summary>
+    /// <summary>Returns true if the eyes need a different grid.</summary>
     static bool LoadSettings()
     {
         Settings s = Settings.Load();
@@ -319,13 +240,26 @@ static class Program
         GC.Collect();       // rare: drops the big tables of the previous eyes
     }
 
+    /// <summary>New eyes in the same windows, so nothing flashes.</summary>
+    static void Renew()
+    {
+        for (int i = 0; i < eyes.Count; i++)
+        {
+            Eye old = eyes[i], fresh = Eye.Create(old.Window, old.Area, old.Work, 0);
+            if (fresh == null) { old.Invalidate(); continue; }      // no memory: the old eye stays, in the new colours
+            fresh.Continue(old);
+            old.Dispose();
+            eyes[i] = fresh;
+        }
+    }
+
     static IntPtr WallProc(IntPtr h, uint m, IntPtr w, IntPtr l)
     {
         if (m == Native.WM_PAINT)
         {
             Native.PAINTSTRUCT ps;
             IntPtr dc = Native.BeginPaint(h, out ps);
-            foreach (Eye e in eyes) if (e.Window == h) e.PaintAll(dc);
+            foreach (Eye e in eyes) if (e.Window == h && !e.Stale) e.PaintAll(dc);     // a stale one is about to paint itself
             Native.EndPaint(h, ref ps);
             return IntPtr.Zero;
         }
@@ -355,12 +289,12 @@ static class Program
                 return new IntPtr(1);
             case Native.WM_RELOAD:
                 reloaded = true;            // shown at once, without waiting for the next frame
-                if (LoadSettings()) { rebuild = true; return IntPtr.Zero; }
+                if (LoadSettings()) { Renew(); return IntPtr.Zero; }
                 foreach (Eye e in eyes) e.Invalidate();
                 return IntPtr.Zero;
             case Native.WM_TRAY:
                 long ev = l.ToInt64() & 0xFFFF;
-                if (ev == 0x0202) Start("");
+                if (ev == 0x0202) Start(SettingsMode);
                 if (ev == 0x0205) ShowMenu();
                 return IntPtr.Zero;
         }
@@ -404,7 +338,7 @@ static class Program
         if (cmd == 1) paused = !paused;
         if (cmd == 3) quit = true;
         if (cmd == 2) OpenStartupApps();
-        if (cmd == 4) Start("");
+        if (cmd == 4) Start(SettingsMode);
     }
 }
 
