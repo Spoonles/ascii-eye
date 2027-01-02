@@ -23,7 +23,7 @@ This program was made with the help of AI (Claude).
 - A question mark next to a setting explains what it does.
 - 40 interface languages, English by default. One of them is Pirate Speak, arr!
 - Light on the system: only changed characters are redrawn, and nothing is drawn while a window covers the screen, the PC is locked or the display is off.
-- No network access, no telemetry, no administrator rights, no third-party packages.
+- No network access, no telemetry, no administrator rights.
 
 ![Settings window](window.png)
 
@@ -36,14 +36,11 @@ You can also press **Run without installing** to try it first; then it keeps its
 
 The program has no digital signature, so Windows may show a warning: press **More info**, then **Run anyway**. If you do not want to trust a ready file, build it yourself.
 
-**From source:** the C# compiler that ships with Windows is enough, there is nothing else to download.
+**From source:** you need [Rust](https://rustup.rs). The finished file is `target\release\AsciiEye.exe`.
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\build.ps1
-powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```
-
-To choose the folder here, add `-Folder D:\Programs` to the last line.
 
 The app is copied to `%LOCALAPPDATA%\Programs\AsciiEye` or to an `AsciiEye` folder in the place you chose, gets a Start menu shortcut and starts with Windows. Only folders on the computer's own drives work, because the program has to be there when Windows starts. A folder outside your user folder is closed to other users of the computer. `C:\Program Files` does not work: the program never asks for administrator rights.
 Turn startup on or off in Task Manager → Startup apps, like for any other program.
@@ -69,17 +66,21 @@ The translations have not been checked by native speakers yet, so corrections ar
 
 ## Source
 
+Since version 2.1 the program is written in Rust. Version 1.5 and older were written in C#: that code is in the history and under the tag `v1.5`.
+
 | File | What it does |
 | --- | --- |
-| `src/Setup.cs` | Installs and removes the program |
-| `src/StyleCode.cs` | Style codes |
-| `src/Program.cs` | Start, main loop, tray icon, place behind the desktop icons |
-| `src/Eye.cs` | Draws every frame: gaze, lids, characters, gradients |
-| `src/Art.cs` | Shapes and painters of the detailed eyes |
-| `src/Settings.cs` | Reads and writes `settings.ini` |
-| `src/SettingsWindow.cs`, `src/Theme.cs`, `src/ColorPicker.cs`, `src/NameDialog.cs` | Settings window, palette and names of gradients |
-| `src/Lang.cs` | Interface texts |
-| `src/Native.cs` | Win32 API declarations |
+| `src/eye.rs` | Draws every frame: gaze, lids, characters, gradients |
+| `src/art.rs` | Shapes and painters of the detailed eyes |
+| `src/settings.rs` | Reads and writes `settings.ini` |
+| `src/window.rs`, `src/name_dialog.rs` | Settings window and names of gradients |
+| `src/style_code.rs`, `src/clipboard.rs` | Style codes, copy and paste |
+| `common` | Desktop window, tray icon, controls, palette, languages, installation |
+| `resgen` | Adds the icon and the version to the finished file |
+
+The only libraries are [windows-sys](https://github.com/microsoft/windows-rs) and windows-targets by Microsoft (MIT or Apache-2.0). Cargo downloads them when you build the program.
+
+See also [ASCII AI](https://github.com/Spoonles/ascii-ai), a wallpaper with AI logos made of characters.
 
 ## License
 

@@ -1,0 +1,5 @@
+/target/
+/rust/
+*.exe
+settings.ini
+settings.ini.tmp
