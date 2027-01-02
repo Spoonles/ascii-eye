@@ -215,12 +215,16 @@ pub trait Picture: Sized + 'static {
 struct Screen<P> {
     picture: P,
     covered: bool,
+    /// A new window stays invisible until its first frame is ready.
+    shown: bool,
 }
 
 struct Host<P: Picture> {
     app: &'static App,
     look: RefCell<P::Look>,
     screens: RefCell<Vec<Screen<P>>>,
+    /// Windows that go away as soon as the new ones show a picture.
+    old: RefCell<Vec<HWND>>,
     controller: Cell<HWND>,
     taskbar_created: u32,
     paused: Cell<bool>,
@@ -240,6 +244,7 @@ pub fn wallpaper<P: Picture>(app: &'static App) {
             app,
             look: RefCell::new(P::look(ini)),
             screens: RefCell::new(Vec::new()),
+            old: RefCell::new(Vec::new()),
             controller: Cell::new(null_mut()),
             taskbar_created: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
             paused: Cell::new(false),
@@ -339,7 +344,13 @@ impl<P: Picture> Host<P> {
                         if !s.covered || s.picture.stale() {
                             delay = s.picture.frame(&look, &tick).min(delay);
                         }
+                        if !s.shown {
+                            GdiFlush();
+                            SetLayeredWindowAttributes(s.picture.place().window, 0, 255, LWA_ALPHA);
+                            s.shown = true;
+                        }
                     }
+                    self.drop_old();
                 }
                 last = now;
                 next = (next + delay).max(now + delay * 0.5).min(now + delay);
@@ -357,21 +368,43 @@ impl<P: Picture> Host<P> {
     }
 
     fn clear(&self) {
-        let old = self.screens.take();
-        for s in &old {
-            unsafe { DestroyWindow(s.picture.place().window) };
+        let screens = self.screens.take();
+        self.old.borrow_mut().extend(screens.iter().map(|s| s.picture.place().window));
+        self.drop_old();
+    }
+
+    fn drop_old(&self) {
+        for h in self.old.take() {
+            unsafe { DestroyWindow(h) };
         }
     }
 
-    /// A window on every monitor.
+    /// A window on every monitor. Windows and other programs often ask for this when nothing has changed at all,
+    /// so a window that still fits stays: without it the picture of Windows itself would flash.
     unsafe fn build(&self) {
-        self.clear();
         // Explorer may be not ready yet; TaskbarCreated will follow
-        let Some((parent, above)) = desktop() else { return };
+        let Some((parent, above)) = desktop() else { return self.clear() };
         let mut monitors: Vec<(RECT, RECT)> = Vec::new();
         EnumDisplayMonitors(null_mut(), null(), Some(add_monitor), &raw mut monitors as LPARAM);
         let class = self.wall_class();
+        let look = self.look.borrow();
+        let mut before = self.screens.take();
+        let mut screens = Vec::new();
         for (area, work) in monitors {
+            let fits = |p: Place| same_rect(&p.area, &area) && IsWindow(p.window) != 0 && GetParent(p.window) == parent;
+            if let Some(i) = before.iter().position(|s| fits(s.picture.place())) {
+                let mut s = before.swap_remove(i);
+                let place = s.picture.place();
+                // another size of the taskbar: a new picture in the same window
+                if !same_rect(&place.work, &work)
+                    && let Some(mut fresh) = P::create(Place { work, ..place }, &look, 0)
+                {
+                    fresh.go_on(&s.picture);
+                    s.picture = fresh;
+                }
+                screens.push(s);
+                continue;
+            }
             let mut p = POINT { x: area.left, y: area.top };
             ScreenToClient(parent, &mut p);
             // WS_EX_LAYERED is required: since Windows 11 24H2 the desktop window has no GDI surface of its own
@@ -380,15 +413,24 @@ impl<P: Picture> Host<P> {
             if h.is_null() {
                 continue;
             }
-            SetLayeredWindowAttributes(h, 0, 255, LWA_ALPHA);
-            let picture = P::create(Place { window: h, area, work }, &self.look.borrow(), 0);
-            let Some(picture) = picture else {
+            SetLayeredWindowAttributes(h, 0, 0, LWA_ALPHA);
+            let Some(picture) = P::create(Place { window: h, area, work }, &look, 0) else {
                 DestroyWindow(h);
                 continue;
             };
-            self.screens.borrow_mut().push(Screen { picture, covered: false });
             SetWindowLongPtrW(h, GWLP_USERDATA, self as *const Self as isize);
-            SetWindowPos(h, above, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            screens.push(Screen { picture, covered: false, shown: false });
+        }
+        let ours: Vec<HWND> = screens.iter().map(|s| s.picture.place().window).collect();
+        self.old.borrow_mut().extend(before.iter().map(|s| s.picture.place().window));
+        self.screens.replace(screens);
+        if ours.is_empty() {
+            self.drop_old();
+        }
+        for &h in &ours {
+            if IsWindowVisible(h) == 0 || !stands_under(h, above, &ours) {
+                SetWindowPos(h, above, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            }
         }
     }
 
@@ -445,6 +487,19 @@ impl<P: Picture> Host<P> {
             _ => {}
         }
     }
+}
+
+fn same_rect(a: &RECT, b: &RECT) -> bool {
+    (a.left, a.top, a.right, a.bottom) == (b.left, b.top, b.right, b.bottom)
+}
+
+/// Nothing but our own windows is between this one and the icons.
+unsafe fn stands_under(h: HWND, above: HWND, ours: &[HWND]) -> bool {
+    let mut next = GetWindow(h, GW_HWNDPREV);
+    while ours.contains(&next) {
+        next = GetWindow(next, GW_HWNDPREV);
+    }
+    next == above
 }
 
 unsafe extern "system" fn add_monitor(m: HMONITOR, _dc: HDC, r: *mut RECT, l: LPARAM) -> BOOL {
